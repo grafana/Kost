@@ -1,14 +1,18 @@
 package git
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"os/exec"
-	"strings"
+	"io"
+
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/utils/merkletrie"
 )
+
+// renameScore matches git's default similarity threshold for rename detection.
+const renameScore = 50
 
 type Repository struct {
 	wd string
@@ -25,28 +29,30 @@ type ChangedFiles struct {
 	Renamed  map[string]string
 }
 
-func (r Repository) git(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.wd}, args...)...)
-
-	out, err := cmd.Output()
+func (r Repository) open() (*gogit.Repository, error) {
+	repo, err := gogit.PlainOpenWithOptions(r.wd, &gogit.PlainOpenOptions{
+		DetectDotGit:          true,
+		EnableDotGitCommonDir: true,
+	})
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return nil, fmt.Errorf("running %v: %w\n%s", cmd, ee, ee.Stderr)
-		}
-		return nil, fmt.Errorf("running %v: %w", cmd, err)
+		return nil, fmt.Errorf("opening git repository %s: %w", r.wd, err)
 	}
 
-	return out, nil
+	return repo, nil
 }
 
-func (r Repository) GetCommit(ctx context.Context, ref string) (string, error) {
-	head, err := r.git(ctx, "rev-parse", ref)
+func (r Repository) GetCommit(_ context.Context, ref string) (string, error) {
+	repo, err := r.open()
 	if err != nil {
 		return "", err
 	}
 
-	return strings.TrimSpace(string(head)), nil
+	hash, err := repo.ResolveRevision(plumbing.Revision(ref))
+	if err != nil {
+		return "", fmt.Errorf("resolving revision %s: %w", ref, err)
+	}
+
+	return hash.String(), nil
 }
 
 func (r Repository) ChangedFiles(ctx context.Context, oldCommit string, newCommit string) (ChangedFiles, error) {
@@ -54,48 +60,93 @@ func (r Repository) ChangedFiles(ctx context.Context, oldCommit string, newCommi
 		Renamed: make(map[string]string),
 	}
 
-	out, err := r.git(ctx, "diff", "--name-status", oldCommit, newCommit)
+	repo, err := r.open()
 	if err != nil {
 		return cf, err
 	}
 
-	for _, line := range toLines(out) {
-		l := strings.Fields(line)
-		switch l[0] {
-		case "A":
-			cf.Added = append(cf.Added, l[1])
-		case "M":
-			cf.Modified = append(cf.Modified, l[1])
-		case "D":
-			cf.Deleted = append(cf.Deleted, l[1])
-		default:
-			if l[0][0] == 'R' { // it's a rename
-				cf.Renamed[l[1]] = l[2]
-			}
-			// TODO(inkel) ignore for now
+	oldTree, err := commitTree(repo, oldCommit)
+	if err != nil {
+		return cf, err
+	}
+
+	newTree, err := commitTree(repo, newCommit)
+	if err != nil {
+		return cf, err
+	}
+
+	changes, err := object.DiffTreeWithOptions(ctx, oldTree, newTree, &object.DiffTreeOptions{
+		DetectRenames: true,
+		RenameScore:   renameScore,
+	})
+	if err != nil {
+		return cf, fmt.Errorf("diffing %s and %s: %w", oldCommit, newCommit, err)
+	}
+
+	for _, c := range changes {
+		if c.From.Name != "" && c.To.Name != "" && c.From.Name != c.To.Name {
+			cf.Renamed[c.From.Name] = c.To.Name
+			continue
+		}
+
+		action, err := c.Action()
+		if err != nil {
+			return cf, fmt.Errorf("getting change action: %w", err)
+		}
+
+		switch action {
+		case merkletrie.Insert:
+			cf.Added = append(cf.Added, c.To.Name)
+		case merkletrie.Modify:
+			cf.Modified = append(cf.Modified, c.To.Name)
+		case merkletrie.Delete:
+			cf.Deleted = append(cf.Deleted, c.From.Name)
 		}
 	}
 
 	return cf, nil
 }
 
-func (r Repository) Contents(ctx context.Context, head, path string) ([]byte, error) {
-	return r.git(ctx, "cat-file", "blob", head+":"+path)
+func (r Repository) Contents(_ context.Context, head, path string) ([]byte, error) {
+	repo, err := r.open()
+	if err != nil {
+		return nil, err
+	}
+
+	tree, err := commitTree(repo, head)
+	if err != nil {
+		return nil, err
+	}
+
+	f, err := tree.File(path)
+	if err != nil {
+		return nil, fmt.Errorf("getting %s at %s: %w", path, head, err)
+	}
+
+	rd, err := f.Reader()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s at %s: %w", path, head, err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	return io.ReadAll(rd)
 }
 
-func toLines(b []byte) []string {
-	var lines []string
-
-	s := bufio.NewScanner(bytes.NewBuffer(b))
-
-	for s.Scan() {
-		lines = append(lines, s.Text())
+func commitTree(repo *gogit.Repository, rev string) (*object.Tree, error) {
+	hash, err := repo.ResolveRevision(plumbing.Revision(rev))
+	if err != nil {
+		return nil, fmt.Errorf("resolving revision %s: %w", rev, err)
 	}
 
-	if err := s.Err(); err != nil {
-		// TODO(inkel) panicking is probably not the best here
-		panic(err)
+	commit, err := repo.CommitObject(*hash)
+	if err != nil {
+		return nil, fmt.Errorf("getting commit %s: %w", hash, err)
 	}
 
-	return lines
+	tree, err := commit.Tree()
+	if err != nil {
+		return nil, fmt.Errorf("getting tree for commit %s: %w", hash, err)
+	}
+
+	return tree, nil
 }
