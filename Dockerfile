@@ -11,12 +11,7 @@ RUN go mod download
 COPY . .
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH make build-binary
 
-FROM debian:bookworm-slim
-
-RUN apt-get -qqy update && \
-    apt-get -qqy install git-core && \
-    apt-get -qqy autoclean && \
-    apt-get -qqy autoremove
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 COPY --from=build /app/kost /app/
 ENTRYPOINT ["/app/kost"]
