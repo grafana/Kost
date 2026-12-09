@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	"github.com/google/go-github/v50/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/gregjones/httpcache"
 	"github.com/shurcooL/githubv4"
 	"golang.org/x/oauth2"
@@ -43,7 +43,10 @@ func NewClient(ctx context.Context, cfg Config) (Client, error) {
 			return Client{}, fmt.Errorf("creating GitHub application installation transport: %w", err)
 		}
 
-		c := github.NewClient(&http.Client{Transport: t})
+		c, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: t}))
+		if err != nil {
+			return Client{}, fmt.Errorf("creating GitHub App client: %w", err)
+		}
 
 		tok, res, err := c.Apps.CreateInstallationToken(ctx, cfg.AppInstallationID, nil)
 		if err != nil {
@@ -60,16 +63,20 @@ func NewClient(ctx context.Context, cfg Config) (Client, error) {
 
 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
 	c := oauth2.NewClient(ctx, ts)
+	rest, err := github.NewClient(github.WithHTTPClient(c))
+	if err != nil {
+		return Client{}, fmt.Errorf("creating GitHub REST client: %w", err)
+	}
 
 	return Client{
-		c: github.NewClient(c),
+		c: rest,
 		g: githubv4.NewClient(c),
 	}, nil
 }
 
 func (c Client) Comment(ctx context.Context, org, repo string, nr int, comment string) error {
-	_, _, err := c.c.Issues.CreateComment(ctx, org, repo, nr, &github.IssueComment{
-		Body: github.String(comment),
+	_, _, err := c.c.Issues.CreateComment(ctx, org, repo, nr, github.IssueCommentRequest{
+		Body: comment,
 	})
 	return err
 }
