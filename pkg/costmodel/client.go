@@ -306,7 +306,7 @@ func (c *Client) parseResults(results model.Value) (Cost, error) {
 // query queries prometheus with the given query
 func (c *Client) query(ctx context.Context, query string) (model.Value, error) {
 	api := v1.NewAPI(c.client)
-	results, warnings, err := api.Query(ctx, query, time.Now())
+	results, warnings, _, err := api.Query(ctx, query, time.Now())
 	if err != nil {
 		return nil, err
 	}

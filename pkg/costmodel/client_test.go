@@ -307,7 +307,7 @@ func TestClient_GetNodeCount(t *testing.T) {
 			nil,
 		},
 		{
-			"Responds with an error if results is nil.",
+			"Returns ErrNoResults for a successful query with a null vector.",
 			args{
 				context.Background(),
 				"test",
@@ -322,7 +322,7 @@ func TestClient_GetNodeCount(t *testing.T) {
 				},
 			},
 			0,
-			ErrBadQuery,
+			ErrNoResults,
 		},
 		{
 			"Responds with an error if there are no values.",
